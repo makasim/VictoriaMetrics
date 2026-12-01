@@ -104,6 +104,7 @@ func loadWithExpire(filePath string, maxBytes int, expireDuration time.Duration)
 	if err == nil {
 		// Successfully loaded the cache in modeWhole
 		logger.Infof("loaded cache at %s in modeWhole with maxSize %d bytes", filePath, maxBytes)
+		curr.EnableClock()
 		prev := newWithAutoCleanup(1024)
 		return newCacheInternal(curr, prev, modeWhole, maxBytes, expireDuration)
 	}
@@ -322,7 +323,12 @@ func (c *Cache) transitIntoWholeModeLocked(maxBytesSize uint64, t *time.Ticker) 
 
 	// use c.maxBytes instead of maxBytesSize*2 for creating new cache, since otherwise the created cache
 	// couldn't be loaded from file with c.maxBytes limit after saving with maxBytesSize*2 limit.
-	c.curr.Store(newWithAutoCleanup(c.maxBytes))
+	//
+	// The cache in modeWhole isn't rotated, so it relies on CLOCK eviction for keeping frequently accessed entries,
+	// while entries, which aren't accessed anymore, are evicted first.
+	currWhole := newWithAutoCleanup(c.maxBytes)
+	currWhole.EnableClock()
+	c.curr.Store(currWhole)
 
 	c.mu.Unlock()
 
