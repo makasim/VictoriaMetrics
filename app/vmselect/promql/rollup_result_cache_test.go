@@ -25,6 +25,7 @@ func TestRollupResultCacheInitStop(t *testing.T) {
 			StopRollupResultCache()
 		}
 		fs.MustRemoveDir(cacheFilePath)
+		fs.MustRemoveDir(cacheFilePath + "_small")
 		fs.MustRemovePath(cacheFilePath + ".key.prefix")
 	})
 }

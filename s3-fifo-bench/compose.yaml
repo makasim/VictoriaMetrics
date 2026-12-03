@@ -1,0 +1,230 @@
+# Local churn test stand for workingsetcache CLOCK vs stock FIFO (whole mode).
+#
+# Build the vmstorage binaries first (from the repo root):
+#   make vmstorage-linux-arm64   # then rename it to bin/vmstorage-s3fifo-linux-arm64 for the S3-FIFO build
+#
+# Ingestion test (churn, no query load):
+#   docker compose up -d
+#
+# Query test (vmalert steady load + one-off heavy queries), set -scrapeConfigUpdatePercent=0 to disable churn:
+#   docker compose --profile query up -d
+#
+# Clean up, including the storage data:
+#   docker compose --profile query down -v
+#
+# Both vmstorages get all the series (vminsert -replicationFactor=2) and the same squeezed storage/tsid cache,
+# so the only difference between them is the eviction in whole mode.
+#
+# Host ports match the dev jobs in makasim-macbook/vmagent/scrape.yaml:
+#   8482 mkstorage-dev       vmstorage-baseline
+#   8582 mkstorage-dev-8582  vmstorage-clock (CLOCK or S3-FIFO build)
+#   8480 mkinsert-dev        vminsert
+#   8580 mkinsert-dev-8580   vminsert-2
+#   8481 mkselect-dev        vmselect
+#   8980 (not scraped)       vmalert (steady query load)
+#   8529 mkagent-dev-8529    vmagent (load generator)
+
+x-vmstorage-common: &vmstorage-common
+  image: 'victoriametrics/vmstorage:v1.157.0-cluster'
+  # The active series must take more than a half of the cache, so it switches into whole mode.
+  # Check vm_cache_size_bytes{type="storage/tsid"} and vm_cache_mode{type="storage/tsid"} after the start.
+  command:
+    - '-storageDataPath=/vmstorage-data'
+    - '-storage.cacheSizeStorageTSID=192MiB'
+    # The one-off query reads millions of series.
+    - '-search.maxUniqueTimeseries=10000000'
+  deploy:
+    resources:
+      limits:
+        cpus: '3.0'
+        memory: '4G'
+  restart: unless-stopped
+
+services:
+  vmstorage-baseline:
+    <<: *vmstorage-common
+    command:
+      - '-storageDataPath=/vmstorage-data'
+      - '-storage.cacheSizeStorageTSID=192MiB'
+      - '-search.maxUniqueTimeseries=10000000'
+      # Rotate curr/prev every 2m in split mode. It has no effect in whole mode.
+      # The S3-FIFO build doesn't have this flag.
+      - '-cacheExpireDuration=2m'
+    volumes:
+      - 'vmstorage-baseline:/vmstorage-data'
+    ports:
+      - '8482:8482'
+
+  # Runs S3-FIFO build (bin/vmstorage-s3fifo-linux-arm64). Use bin/vmstorage-linux-arm64 for the CLOCK build.
+  vmstorage-clock:
+    <<: *vmstorage-common
+    entrypoint: ['/vmstorage-s3fifo']
+    volumes:
+      - 'vmstorage-clock:/vmstorage-data'
+      - '../bin/vmstorage-s3fifo-linux-arm64:/vmstorage-s3fifo:ro'
+    ports:
+      - '8582:8482'
+
+  vminsert: &vminsert
+    image: 'victoriametrics/vminsert:v1.157.0-cluster'
+    command:
+      - '-replicationFactor=2'
+      - '-storageNode=vmstorage-baseline:8400,vmstorage-clock:8400'
+    ports:
+      - '8480:8480'
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: '1G'
+    restart: unless-stopped
+
+  vminsert-2:
+    <<: *vminsert
+    ports:
+      - '8580:8480'
+
+  vmselect:
+    image: 'victoriametrics/vmselect:v1.157.0-cluster'
+    command:
+      - '-replicationFactor=2'
+      - '-storageNode=vmstorage-baseline:8401,vmstorage-clock:8401'
+      # The one-off query reads millions of series.
+      - '-search.maxUniqueTimeseries=10000000'
+      - '-search.maxQueryDuration=5m'
+    ports:
+      - '8481:8481'
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: '4G'
+    restart: unless-stopped
+
+  # Steady query load. Its working set should stay in storage/metricName and storage/metricID caches.
+  vmalert:
+    profiles: ['query']
+    image: 'victoriametrics/vmalert:v1.157.0'
+    command:
+      - '-datasource.url=http://vmselect:8481/select/0/prometheus'
+      - '-remoteWrite.url=http://vminsert:8480/insert/0/prometheus'
+      - '-rule=/etc/vmalert/rules.yml'
+    volumes:
+      - './vmalert-rules.yml:/etc/vmalert/rules.yml:ro'
+    ports:
+      # 8880 is used by the local vmalert.
+      - '8980:8880'
+    depends_on:
+      - vmselect
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: '256M'
+    restart: unless-stopped
+
+  # One-off heavy query every 2 minutes. Every run selects the next metric group, so it reads series
+  # (0.3-2M series created today), which aren't read by the steady query load.
+  # They shouldn't evict the steady query working set from the caches.
+  oneoff-query:
+    profiles: ['query']
+    image: 'curlimages/curl:8.11.1'
+    entrypoint: ['/bin/sh', '-c']
+    command:
+      - |
+        set -- memory network disk netstat vmstat filesystem sockstat softnet
+        while true; do
+          g=$$1; shift; set -- "$$@" "$$g"
+          curl -s -o /dev/null -w "$$(date -u +%FT%TZ) group=$${g} code=%{http_code} time=%{time_total}s\n" \
+            http://vmselect:8481/select/0/prometheus/api/v1/query \
+            --data-urlencode "query=count({__name__=~\"node_$${g}_.+\"})" \
+            -d nocache=1
+          sleep 120
+        done
+    depends_on:
+      - vmselect
+    deploy:
+      resources:
+        limits:
+          cpus: '0.1'
+          memory: '32M'
+    restart: unless-stopped
+
+  node-exporter:
+    image: 'prom/node-exporter:v1.10.2'
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: '64M'
+    restart: unless-stopped
+
+  nginx:
+    image: 'nginx:1.31.8-alpine-slim'
+    command: ['nginx', '-c', '/opt/nginx/nginx.conf']
+    volumes:
+      - './nginx.conf:/opt/nginx/nginx.conf:ro'
+    tmpfs:
+      - '/tmp/nginx/client_temp'
+    depends_on:
+      - node-exporter
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: '128M'
+    restart: unless-stopped
+
+  vmagent:
+    image: 'victoriametrics/vmagent:v1.157.0'
+    command:
+      - '-promscrape.config=http://localhost:8436/api/v1/config'
+      # Must be smaller than vmagent-config-updater -scrapeConfigUpdateInterval, so every churn wave is picked up.
+      - '-promscrape.configCheckInterval=15s'
+      - '-promscrape.disableCompression'
+      - '-promscrape.noStaleMarkers'
+      # Every sample is sent to both vminserts.
+      - '-remoteWrite.url=http://vminsert:8480/insert/0/prometheus/api/v1/write'
+      - '-remoteWrite.url=http://vminsert-2:8480/insert/0/prometheus/api/v1/write'
+      - '-remoteWrite.tmpDataPath=/vmagent-data'
+      - '-remoteWrite.maxDiskUsagePerURL=100MiB'
+    volumes:
+      - 'vmagent:/vmagent-data'
+    # Shares the network namespace with the config updater, so the scrape config is fetched from localhost.
+    # vmagent exits if the config is unavailable at start, so the updater owns the namespace and the ports.
+    network_mode: 'service:vmagent-config-updater'
+    depends_on:
+      - vmagent-config-updater
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'
+          memory: '2G'
+    restart: unless-stopped
+
+  # Generates -targetsCount scrape targets pointing to nginx and replaces -scrapeConfigUpdatePercent of them
+  # (i.e. creates new series) every -scrapeConfigUpdateInterval.
+  vmagent-config-updater:
+    image: 'victoriametrics/vmagent-config-updater:v2.1.0'
+    command:
+      - '--httpListenAddr=:8436'
+      # ~1400 series per target: 143 -> 200k, 571 -> 800k, 857 -> 1.2M active series.
+      - '--targetsCount=714'
+      - '--targetAddr=nginx:9102'
+      - '--scrapeInterval=10s'
+      - '--scrapeConfigUpdatePercent=30'
+      - '--scrapeConfigUpdateInterval=1m'
+    ports:
+      # vmagent metrics.
+      - '8529:8429'
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: '256M'
+    restart: unless-stopped
+
+volumes:
+  vmstorage-baseline:
+  vmstorage-clock:
+  vmagent:

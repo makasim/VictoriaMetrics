@@ -1,0 +1,18 @@
+# Steady query load. Its series should stay in storage/metricName and storage/metricIDs caches.
+#
+# Every selector matches all the series created during the day (the per-day index), not only the live ones.
+# With the churn this is ~20k series per metric with a single series per target, so the rules match ~100k series.
+groups:
+  - name: steady
+    interval: 30s
+    rules:
+      - record: bench:node_load1:avg
+        expr: avg(node_load1)
+      - record: bench:node_load5:avg
+        expr: avg(node_load5)
+      - record: bench:node_load15:avg
+        expr: avg(node_load15)
+      - record: bench:node_procs_running:sum
+        expr: sum(node_procs_running)
+      - record: bench:node_memory_MemAvailable_bytes:avg
+        expr: avg(node_memory_MemAvailable_bytes)
