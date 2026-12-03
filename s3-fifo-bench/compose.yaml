@@ -36,7 +36,7 @@ x-vmstorage-common: &vmstorage-common
   deploy:
     resources:
       limits:
-        cpus: '3.0'
+        cpus: '4.0'
         memory: '4G'
   restart: unless-stopped
 
@@ -59,6 +59,12 @@ services:
   vmstorage-clock:
     <<: *vmstorage-common
     entrypoint: ['/vmstorage-s3fifo']
+    command:
+      - '-storageDataPath=/vmstorage-data'
+      # 224MiB = 7 chunks per bucket: small 32MiB + main 192MiB, so main equals the baseline cache size.
+      # Sizes are rounded up to 32MiB steps, so 230MiB would become 256MiB (main 224MiB).
+      - '-storage.cacheSizeStorageTSID=224MiB'
+      - '-search.maxUniqueTimeseries=10000000'
     volumes:
       - 'vmstorage-clock:/vmstorage-data'
       - '../bin/vmstorage-s3fifo-linux-arm64:/vmstorage-s3fifo:ro'
