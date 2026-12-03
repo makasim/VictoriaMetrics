@@ -191,6 +191,23 @@ func (c *Cache) Del(k []byte) {
 	c.buckets[idx].Del(h)
 }
 
+// EnableClock enables CLOCK eviction for c.
+//
+// By default the cache evicts the oldest entries (FIFO) when it is full.
+// With CLOCK eviction, entries accessed via Get, HasGet or Has since they were written
+// are moved to the head of the cache instead of being evicted, while entries,
+// which weren't accessed, are evicted first. This keeps frequently accessed entries
+// in the cache when it is filled with entries, which aren't accessed again.
+//
+// CLOCK eviction needs additional memory - 2KB per every 64KB of cache data.
+//
+// The access information isn't saved to file, so it must be enabled after LoadFromFile* calls.
+func (c *Cache) EnableClock() {
+	for i := range c.buckets[:] {
+		c.buckets[i].EnableClock()
+	}
+}
+
 // Reset removes all the items from the cache.
 func (c *Cache) Reset() {
 	for i := range c.buckets[:] {
@@ -236,6 +253,31 @@ type bucket struct {
 
 	collisions  uint64
 	corruptions uint64
+
+	// clock enables CLOCK eviction. See Cache.EnableClock.
+	clock bool
+
+	// refs contains access bits for entries in chunks when clock is enabled.
+	//
+	// refs[chunkIdx] has a bit per every 4 bytes of chunks[chunkIdx].
+	// Every entry occupies at least 4 bytes, so entries never share bits.
+	// Bits are set via atomic operations under b.mu.RLock, and are cleared under b.mu.Lock.
+	refs [][]uint64
+}
+
+// refsWordsPerChunk is the number of uint64 words needed for storing a bit per every 4 bytes of a chunk.
+const refsWordsPerChunk = chunkSize / 4 / 64
+
+func (b *bucket) EnableClock() {
+	b.mu.Lock()
+	b.clock = true
+	b.refs = make([][]uint64, len(b.chunks))
+	for i, chunk := range b.chunks {
+		if chunk != nil {
+			b.refs[i] = make([]uint64, refsWordsPerChunk)
+		}
+	}
+	b.mu.Unlock()
 }
 
 func (b *bucket) Init(maxBytes uint64) {
@@ -259,6 +301,9 @@ func (b *bucket) Reset() {
 		chunks[i] = nil
 	}
 	b.m = make(map[uint64]uint64)
+	if b.clock {
+		b.refs = make([][]uint64, len(chunks))
+	}
 	b.idx = 0
 	b.gen = 1
 	atomic.StoreUint64(&b.getCalls, 0)
@@ -344,7 +389,6 @@ func (b *bucket) Set(k, v []byte, h uint64) {
 	if chunkIdxNew > chunkIdx {
 		if chunkIdxNew >= uint64(len(chunks)) {
 			idx = 0
-			idxNew = kvLen
 			chunkIdx = 0
 			b.gen++
 			if b.gen&((1<<genSizeBits)-1) == 0 {
@@ -353,15 +397,23 @@ func (b *bucket) Set(k, v []byte, h uint64) {
 			needClean = true
 		} else {
 			idx = chunkIdxNew * chunkSize
-			idxNew = idx + kvLen
 			chunkIdx = chunkIdxNew
 		}
-		chunks[chunkIdx] = chunks[chunkIdx][:0]
+		if b.clock {
+			// Keep entries accessed since they were written at the head of the chunk.
+			idx += b.reinsertAccessedLocked(chunkIdx, kvLen)
+		} else {
+			chunks[chunkIdx] = chunks[chunkIdx][:0]
+		}
+		idxNew = idx + kvLen
 	}
 	chunk := chunks[chunkIdx]
 	if chunk == nil {
 		chunk = getChunk()
 		chunk = chunk[:0]
+		if b.clock {
+			b.refs[chunkIdx] = make([]uint64, refsWordsPerChunk)
+		}
 	}
 	chunk = append(chunk, kvLenBuf[:]...)
 	chunk = append(chunk, k...)
@@ -373,6 +425,96 @@ func (b *bucket) Set(k, v []byte, h uint64) {
 		b.cleanLocked()
 	}
 	b.mu.Unlock()
+}
+
+// reinsertAccessedLocked prepares chunks[chunkIdx] for writing new entries when clock is enabled.
+//
+// The chunk contains the oldest entries in the bucket. Entries accessed since they were written
+// are moved to the beginning of the chunk, so they become the newest entries.
+// Their access bits are cleared, so they are evicted on the next pass if they aren't accessed again.
+//
+// Other entries are evicted lazily in the same way as without clock: they remain readable
+// until they are overwritten by new entries. This is important for buckets with a single chunk,
+// since such a chunk contains the most recently written entries too.
+//
+// Accessed entries are moved only while there is a room for the new entry with kvLen size,
+// so a single Set call never touches more than one chunk.
+//
+// Returns the size of the moved entries.
+//
+// b.mu must be locked and b.gen must be already updated for the chunk.
+func (b *bucket) reinsertAccessedLocked(chunkIdx, kvLen uint64) uint64 {
+	chunk := b.chunks[chunkIdx]
+	if chunk == nil {
+		// The chunk wasn't used yet.
+		return 0
+	}
+
+	// Entries in the chunk were written with the previous generation.
+	bGen := b.gen & ((1 << genSizeBits) - 1)
+	prevGen := bGen - 1
+	if bGen == 1 {
+		prevGen = maxGen
+	}
+
+	// The first pass calculates the size of entries to move, so the second pass knows
+	// which of the remaining entries are going to be overwritten by the moved entries.
+	movedLen := b.moveAccessedLocked(chunkIdx, prevGen, kvLen, false, 0)
+	b.moveAccessedLocked(chunkIdx, prevGen, kvLen, true, movedLen)
+
+	clear(b.refs[chunkIdx])
+	b.chunks[chunkIdx] = chunk[:movedLen]
+	return movedLen
+}
+
+// moveAccessedLocked iterates over entries in chunks[chunkIdx] written with prevGen
+// and returns the summary size of accessed entries, which fit the chunk together with the new entry with kvLen size.
+//
+// If move is set, then it moves these entries to the beginning of the chunk and deletes the remaining entries
+// located before movedLen, since they are overwritten by the moved entries.
+func (b *bucket) moveAccessedLocked(chunkIdx, prevGen, kvLen uint64, move bool, movedLen uint64) uint64 {
+	chunk := b.chunks[chunkIdx]
+	refs := b.refs[chunkIdx]
+	chunkStart := chunkIdx * chunkSize
+	dstIdx := uint64(0)
+	srcIdx := uint64(0)
+	for srcIdx+4 <= uint64(len(chunk)) {
+		kvLenBuf := chunk[srcIdx : srcIdx+4]
+		keyLen := (uint64(kvLenBuf[0]) << 8) | uint64(kvLenBuf[1])
+		valLen := (uint64(kvLenBuf[2]) << 8) | uint64(kvLenBuf[3])
+		entryLen := 4 + keyLen + valLen
+		if srcIdx+entryLen > uint64(len(chunk)) {
+			// Corrupted data during the load from file.
+			break
+		}
+		bitIdx := srcIdx / 4
+		accessed := atomic.LoadUint64(&refs[bitIdx/64])&(1<<(bitIdx%64)) != 0
+		if !accessed && (!move || srcIdx >= movedLen) {
+			// Fast path - the entry stays in place.
+			srcIdx += entryLen
+			continue
+		}
+
+		h := xxhash.Sum64(chunk[srcIdx+4 : srcIdx+4+keyLen])
+		if b.m[h] != (chunkStart+srcIdx)|(prevGen<<bucketSizeBits) {
+			// The entry has been deleted or overwritten.
+			srcIdx += entryLen
+			continue
+		}
+		if accessed && dstIdx+entryLen+kvLen < chunkSize {
+			if move {
+				// The entry can be moved only to lower offset, so it never overwrites entries, which weren't processed yet.
+				copy(chunk[dstIdx:], chunk[srcIdx:srcIdx+entryLen])
+				b.m[h] = (chunkStart + dstIdx) | (b.gen << bucketSizeBits)
+			}
+			dstIdx += entryLen
+		} else if move && srcIdx < movedLen {
+			// The entry is overwritten by the moved entries.
+			delete(b.m, h)
+		}
+		srcIdx += entryLen
+	}
+	return dstIdx
 }
 
 func (b *bucket) Get(dst, k []byte, h uint64, returnDst bool) ([]byte, bool) {
@@ -394,6 +536,7 @@ func (b *bucket) Get(dst, k []byte, h uint64, returnDst bool) ([]byte, bool) {
 			}
 			chunk := chunks[chunkIdx]
 			idx %= chunkSize
+			entryIdx := idx
 			if idx+4 >= chunkSize {
 				// Corrupted data during the load from file. Just skip it.
 				atomic.AddUint64(&b.corruptions, 1)
@@ -414,6 +557,9 @@ func (b *bucket) Get(dst, k []byte, h uint64, returnDst bool) ([]byte, bool) {
 					dst = append(dst, chunk[idx:idx+valLen]...)
 				}
 				found = true
+				if b.clock {
+					b.markAccessed(chunkIdx, entryIdx, gen != bGen)
+				}
 			} else {
 				atomic.AddUint64(&b.collisions, 1)
 			}
@@ -425,6 +571,30 @@ end:
 		atomic.AddUint64(&b.misses, 1)
 	}
 	return dst, found
+}
+
+// markAccessed marks the entry at entryIdx offset in chunks[chunkIdx] as accessed.
+//
+// isPrevGen must be set if the entry was written with the previous generation.
+//
+// b.mu must be read-locked.
+func (b *bucket) markAccessed(chunkIdx, entryIdx uint64, isPrevGen bool) {
+	if isPrevGen && chunkIdx == b.idx/chunkSize {
+		// The entry is located in the chunk, which is being overwritten with new entries.
+		// Its access bit may belong to a new entry, so do not set it.
+		return
+	}
+	refs := b.refs[chunkIdx]
+	if refs == nil {
+		return
+	}
+	bitIdx := entryIdx / 4
+	word := &refs[bitIdx/64]
+	bit := uint64(1) << (bitIdx % 64)
+	// Check the bit before setting it in order to avoid contention on frequently accessed entries.
+	if atomic.LoadUint64(word)&bit == 0 {
+		atomic.OrUint64(word, bit)
+	}
 }
 
 func (b *bucket) Del(h uint64) {
