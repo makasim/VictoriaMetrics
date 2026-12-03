@@ -30,7 +30,14 @@ x-vmstorage-common: &vmstorage-common
   # Check vm_cache_size_bytes{type="storage/tsid"} and vm_cache_mode{type="storage/tsid"} after the start.
   command:
     - '-storageDataPath=/vmstorage-data'
-    - '-storage.cacheSizeStorageTSID=192MiB'
+    # Query test: all the 2M series must fit, so the ingestion doesn't depend on the eviction.
+    - '-storage.cacheSizeStorageTSID=512MiB'
+    # Query test: ~106 bytes per name, so 128MiB holds ~1.26M of 2M names (S3-FIFO: main 96MiB + small 32MiB).
+    # The steady query working set (~300k series) fits, while the wipe query reading all the series doesn't.
+    - '-storage.cacheSizeStorageMetricName=128MiB'
+    # storage/metricIDs has no size flag, it is allowedBytes/16 = 64MiB (S3-FIFO: main 32MiB + small 32MiB).
+    # This also shrinks the other default-sized caches, the same way on both nodes.
+    - '-memory.allowedBytes=1GiB'
     # The one-off query reads millions of series.
     - '-search.maxUniqueTimeseries=10000000'
   deploy:
@@ -43,13 +50,6 @@ x-vmstorage-common: &vmstorage-common
 services:
   vmstorage-baseline:
     <<: *vmstorage-common
-    command:
-      - '-storageDataPath=/vmstorage-data'
-      - '-storage.cacheSizeStorageTSID=192MiB'
-      - '-search.maxUniqueTimeseries=10000000'
-      # Rotate curr/prev every 2m in split mode. It has no effect in whole mode.
-      # The S3-FIFO build doesn't have this flag.
-      - '-cacheExpireDuration=2m'
     volumes:
       - 'vmstorage-baseline:/vmstorage-data'
     ports:
@@ -59,12 +59,6 @@ services:
   vmstorage-clock:
     <<: *vmstorage-common
     entrypoint: ['/vmstorage-s3fifo']
-    command:
-      - '-storageDataPath=/vmstorage-data'
-      # 224MiB = 7 chunks per bucket: small 32MiB + main 192MiB, so main equals the baseline cache size.
-      # Sizes are rounded up to 32MiB steps, so 230MiB would become 256MiB (main 224MiB).
-      - '-storage.cacheSizeStorageTSID=224MiB'
-      - '-search.maxUniqueTimeseries=10000000'
     volumes:
       - 'vmstorage-clock:/vmstorage-data'
       - '../bin/vmstorage-s3fifo-linux-arm64:/vmstorage-s3fifo:ro'
@@ -98,6 +92,8 @@ services:
       # The one-off query reads millions of series.
       - '-search.maxUniqueTimeseries=10000000'
       - '-search.maxQueryDuration=5m'
+      # Many steady rules run concurrently, the default is 2x CPUs.
+      - '-search.maxConcurrentRequests=16'
     ports:
       - '8481:8481'
     deploy:
@@ -129,23 +125,21 @@ services:
           memory: '256M'
     restart: unless-stopped
 
-  # One-off heavy query every 2 minutes. Every run selects the next metric group, so it reads series
-  # (0.3-2M series created today), which aren't read by the steady query load.
-  # They shouldn't evict the steady query working set from the caches.
+  # Cache wiper: a one-off query reading all the series, then a 3 minutes pause, so the steady load recovers in between.
+  # It reads more names than storage/metricName holds, so it shouldn't evict the steady query working set.
   oneoff-query:
     profiles: ['query']
     image: 'curlimages/curl:8.11.1'
     entrypoint: ['/bin/sh', '-c']
     command:
       - |
-        set -- memory network disk netstat vmstat filesystem sockstat softnet
+        sleep 60
         while true; do
-          g=$$1; shift; set -- "$$@" "$$g"
-          curl -s -o /dev/null -w "$$(date -u +%FT%TZ) group=$${g} code=%{http_code} time=%{time_total}s\n" \
+          curl -s -o /dev/null -w "$$(date -u +%FT%TZ) code=%{http_code} time=%{time_total}s\n" \
             http://vmselect:8481/select/0/prometheus/api/v1/query \
-            --data-urlencode "query=count({__name__=~\"node_$${g}_.+\"})" \
+            --data-urlencode 'query=count({__name__=~".+"})' \
             -d nocache=1
-          sleep 120
+          sleep 180
         done
     depends_on:
       - vmselect
@@ -214,11 +208,12 @@ services:
     image: 'victoriametrics/vmagent-config-updater:v2.1.0'
     command:
       - '--httpListenAddr=:8436'
-      # ~1400 series per target: 143 -> 200k, 571 -> 800k, 857 -> 1.2M active series.
-      - '--targetsCount=857'
+      # ~1400 series per target: 143 -> 200k, 429 -> 600k, 571 -> 800k, 857 -> 1.2M active series.
+      - '--targetsCount=1429'
       - '--targetAddr=nginx:9102'
       - '--scrapeInterval=10s'
-      - '--scrapeConfigUpdatePercent=30'
+      # No churn for the query test.
+      - '--scrapeConfigUpdatePercent=0'
       - '--scrapeConfigUpdateInterval=1m'
     ports:
       # vmagent metrics.
