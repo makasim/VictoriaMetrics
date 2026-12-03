@@ -209,7 +209,7 @@ services:
     command:
       - '--httpListenAddr=:8436'
       # ~1400 series per target: 143 -> 200k, 571 -> 800k, 857 -> 1.2M active series.
-      - '--targetsCount=714'
+      - '--targetsCount=857'
       - '--targetAddr=nginx:9102'
       - '--scrapeInterval=10s'
       - '--scrapeConfigUpdatePercent=30'

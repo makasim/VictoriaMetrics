@@ -15,12 +15,12 @@ type ghost struct {
 	fps []uint32
 }
 
-// ghostBytesPerSlot is the assumed average size of an entry in the main cache.
+// ghostBytesPerSlot defines the ghost size: it has a slot per every ghostBytesPerSlot bytes of the main cache.
 //
-// The ghost has a slot per every ghostBytesPerSlot bytes of the main cache,
-// so it remembers approximately the same number of keys as the main cache contains.
-// It occupies 4/ghostBytesPerSlot = 2.5% of the main cache size.
-const ghostBytesPerSlot = 160
+// This is approximately 4x the number of keys the main cache contains, so under heavy churn
+// the ghost still remembers keys evicted from the small cache until they are set again.
+// It occupies 4/ghostBytesPerSlot = 10% of the main cache size.
+const ghostBytesPerSlot = 40
 
 func newGhost(mainBytes int) *ghost {
 	n := mainBytes / ghostBytesPerSlot
