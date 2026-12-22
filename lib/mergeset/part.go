@@ -24,7 +24,7 @@ func SetIndexBlocksCacheSize(size int) {
 func getMaxIndexBlocksCacheSize() int {
 	maxIndexBlockCacheSizeOnce.Do(func() {
 		if maxIndexBlockCacheSize <= 0 {
-			maxIndexBlockCacheSize = int(0.10 * float64(memory.Allowed()))
+			maxIndexBlockCacheSize = int(0.05 * float64(memory.Allowed()))
 		}
 	})
 	return maxIndexBlockCacheSize
@@ -43,7 +43,7 @@ func SetDataBlocksCacheSize(size int) {
 func getMaxInmemoryBlocksCacheSize() int {
 	maxInmemoryBlockCacheSizeOnce.Do(func() {
 		if maxInmemoryBlockCacheSize <= 0 {
-			maxInmemoryBlockCacheSize = int(0.25 * float64(memory.Allowed()))
+			maxInmemoryBlockCacheSize = int(0.10 * float64(memory.Allowed()))
 		}
 	})
 	return maxInmemoryBlockCacheSize
@@ -52,6 +52,14 @@ func getMaxInmemoryBlocksCacheSize() int {
 // SetDataBlocksSparseCacheSize overrides the default size of indexdb/dataBlocksSparse cache
 func SetDataBlocksSparseCacheSize(size int) {
 	maxInmemorySparseMergeCacheSize = size
+}
+
+// ResetSparseCache removes all the blocks from indexdb/dataBlocksSparse cache.
+//
+// The sparse cache is used only by rare forced merges, so it should be reset
+// after they finish in order to free up memory occupied by it.
+func ResetSparseCache() {
+	ibSparseCache.Reset()
 }
 
 func getMaxInmemoryBlocksSparseCacheSize() int {
